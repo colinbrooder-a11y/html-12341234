@@ -1,51 +1,40 @@
-Read-only audit for deployment planning. Do NOT edit, stage, commit, push, stash, switch branches, delete, or run deploy commands. Use only read-only git and file inspection. If a check can't run, say so.
+Read-only inventory for a minimal demo front end. Do NOT edit, stage, commit, push, stash, switch branches, delete, or deploy. Use only read-only git and file inspection, plus local HTTP GET requests to localhost. If a check can't run, say so.
 
 Repo: C:\Users\t4r45z6\intake-pipeline
-Branch I'm on: fix/smoke-tests-sql-auth (based on main). Last commit: 014a26d.
+Branch: fix/smoke-tests-sql-auth (last commit 014a26d).
+Local Functions host (if running): http://localhost:7071
 
-Report the following, in this order, as a single block I can paste back:
+Goal: a stripped-down front end that shows the backend ("the brain") works. Manager has approved this. I need to know exactly what the backend can do today so I can decide what the front end can show.
 
-1. GIT
-   - `git branch --show-current`, `git --no-pager log --oneline -5`, `git --no-pager log --oneline origin/main -5`
-   - `git status --short` (full list)
-   - `git --no-pager diff --stat` and `git --no-pager diff --cached --stat`
-   - Whether fix/smoke-tests-sql-auth is pushed and whether origin has it: `git branch -vv` and `git ls-remote --heads origin fix/smoke-tests-sql-auth`
-   - Whether there's an open PR for it: `gh pr list --head fix/smoke-tests-sql-auth` and `gh pr list --state open`
+1. WHAT WORKS NOW (run and report)
+   - Is the Functions host running? If so, GET http://localhost:7071/api/health and report the status code and body.
+   - Is Azurite reachable on port 10000? (Test-NetConnection 127.0.0.1 -Port 10000)
+   - `dotnet build src/Orchestrator` and `dotnet build src/SmokeTests`: report error and warning counts.
+   - `dotnet test src/Tests`: report pass and fail counts.
+   - `dotnet run --project src/SmokeTests`: report the four check results, verbatim.
 
-2. DEPLOYMENT PIPELINE
-   - List .github/workflows/ and show the trigger section (on:) and main job steps of ci.yml and deploy-api.yml. Don't print secrets.
-   - Whether deploy-api.yml references a Function App name, resource group, or health URL, and what it is.
-   - Whether any workflow references Terraform or a separate infra repo.
+2. ENDPOINTS
+   - List every HTTP-triggered function in src/Orchestrator: function name, route, method, and auth level.
+   - For each, say whether it does real work or is a stub, and quote the relevant line.
+   - Confirm /api/health is anonymous and calls nothing else.
 
-3. ORCHESTRATOR (src/Orchestrator)
-   - Full file list.
-   - Location of host.json, local.settings.json (if present), and Orchestrator.csproj.
-   - Every function defined (grep for [Function( ) with its route and trigger type).
-   - Whether it builds: `dotnet build src/Orchestrator` (report errors and warnings count).
-   - Whether it has any SQL, Foundry/OpenAI, or Key Vault code, and whether it's stubbed.
+3. WHAT THE BACKEND CAN ACCEPT AND RETURN
+   - Does any endpoint accept a JSON body? If yes, show the expected fields. Tom's rule: chat text goes in a JSON field named "message".
+   - Does any code call gpt-5.4-mini or text-embedding-3-small? List file and line, and whether it's implemented.
 
-4. DATA LAYER
-   - Files in src/Data. For each one, say whether it's an interface, a filesystem stub, or a SQL implementation.
-   - Whether any file references Microsoft.Data.SqlClient in actual code, not just csproj.
-   - Whether db/grants-dev.sql exists and what it contains (names only; no secrets).
+4. FRONT END (what already exists)
+   - Search the repo for .html, .css, .js, .tsx, or any Static Web App config (staticwebapp.config.json). List any found.
+   - Read docs/ui-design.v1.md and summarize the screens it defines in 5 bullets or fewer. Note any screen that is marked as the first or minimal version.
+   - Is there any front-end folder or project? If none, say so.
 
-5. JUDGMENT CHECK AND LLM CLIENT
-   - Search src/ and prompts/ for "gpt-5.4-mini", "AzureAI", "ChatClient", "citation", "judgment". List files and whether they're implemented or placeholder.
+5. DATA BEHAVIOR
+   - Do any repository implementations (src/Data) read or write real data, or only use filesystem stubs? Say which, and the storage path they use.
+   - Does the schema in db/schema_microsoft.sql get used by any code path today?
 
-6. CONFIG
-   - local.settings.example.json keys (names only).
-   - Whether any setting values are hard-coded in .cs files (search for "ais-westus", "sql-westus", "https://").
-   - Whether .gitignore covers local.settings.json.
-
-7. TESTS
-   - `dotnet test src/Tests` (pass/fail counts).
-   - `dotnet build src/SmokeTests` (warnings).
-
-8. UNTRACKED AND STRAY FILES
-   - Contents size and first 3 lines of the file named "how --stat HEAD", and whether it's empty.
-   - Whether db/schema_microsoft.sql and host.json are untracked.
+6. GAPS FOR A MINIMAL DEMO
+   - Based on the above, list the smallest set of changes needed for a page that (a) shows backend health and (b) submits one idea and shows a result. Mark each as: exists, needs small change, or needs new code.
 
 Output format:
-- A summary of at most 10 lines at the top.
-- Then the eight sections above, each with a short bullet list.
-- End with the exact output of these commands, copied verbatim: git status --short, git branch -vv, gh pr list --head fix/smoke-tests-sql-auth.
+- Summary, 5 lines max, saying what works right now.
+- Then the six sections above, each as a short bullet list.
+- End with the exact outputs of: curl or Invoke-WebRequest to http://localhost:7071/api/health, and dotnet run --project src/SmokeTests.
