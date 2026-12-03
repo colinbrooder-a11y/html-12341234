@@ -1,30 +1,50 @@
-Branch: chore/local-settings-template, created from main.
+You are auditing the state of the intake-pipeline repo (C#/.NET 10, Azure Functions, Azure SQL, Azure AI Foundry). Your job is to report what is working and what still needs fixing. Do NOT edit files, stage, commit, push, stash, switch branches, or delete anything. Use read-only git and file inspection only.
 
-Goal: provide a placeholder local.settings.json template with the required keys, and make sure real values can never be committed.
+Context:
+- Local repo: C:\Users\t4r45z6\intake-pipeline
+- Current branch: main, which is up to date with origin/main but has many uncommitted local edits.
+- A new local branch fix/smoke-tests-sql-auth was created from main and has one commit that adds the Microsoft.Data.SqlClient.Extensions.Azure package reference to src/SmokeTests/SmokeTests.csproj. Verify whether that commit exists and what it contains.
+- Existing branch feature/smoke-tests (commit 93ea6d5) and feature/schema-validation-test (eb6c3e8) may hold related work. Compare them to main.
+- Uncommitted: src/SmokeTests/Program.cs has a change removing the max_tokens = 1 cap from the chat check. This is an open team decision and must not be committed yet.
+- Uncommitted files in main also include README.md, docs/integration-map.v1.md, docs/status-machine.md, docs/ui-design.v1.md, prompts/intake-agent.v1.md, rules/ruleset.v1.json, schema/intake-record.v1.json, several src/Data, src/Rules, src/PipelineRunner, and src/Tests files, and deletions of db/schema.sql and db/schema_mcrsft.sql. Untracked: db/schema_microsoft.sql and a stray file named "how --stat HEAD".
+- Local settings: local.settings.json is gitignored and was created locally.
 
-Steps:
-1. Check whether a local.settings.json already exists in the repo. Do not read or print its values if it contains real secrets. Report only whether it exists and whether git tracks it (git ls-files).
-2. Create local.settings.example.json at the repo root (or in src/PipelineRunner if that is where the Function App settings live; report which location you chose and why) with this structure:
+Please check and report:
 
-{
-  "IsEncrypted": false,
-  "Values": {
-    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
-    "AOAI_ENDPOINT": "https://<your-resource>.openai.azure.com/",
-    "AOAI_CHAT_DEPLOYMENT": "<chat-deployment-name>",
-    "AOAI_EMBED_DEPLOYMENT": "<embedding-deployment-name>",
-    "SQL_CONNECTION": "Server=tcp:<server>.database.windows.net,1433;Database=<db>;Authentication=Active Directory Default;Encrypt=True;"
-  }
-}
+1. Git state
+   - Current branch, and all branches with their last commit and whether they're pushed to origin.
+   - Every uncommitted and untracked change, grouped by whether it looks intentional, looks like a stray artifact, or needs review. Flag deleted files explicitly.
+   - Whether the stray "how --stat HEAD" file is empty or has content.
+   - Whether any secret-like values (keys, connection strings with passwords) appear in tracked or untracked files. Flag them without printing the values.
 
-   Placeholders must be obviously fake. Do not put any real endpoint, key, or connection string in this file.
-3. Ensure ignore rules: add local.settings.json to .gitignore if it is not already there. Verify with git check-ignore -v local.settings.json.
-4. Do not add AOAI_API_KEY to the template. Note in the report that key auth is optional and should come from the environment or Key Vault, not a file.
-5. Document the keys in a short README section or in the example file's sibling README.md, with one line per key describing what it is.
+2. SmokeTests
+   - Whether src/SmokeTests builds (dotnet build src/SmokeTests). Report warnings, especially NU1603.
+   - Whether SmokeTests.csproj has the Extensions.Azure reference and which version.
+   - Whether Program.cs still has any debug Console.WriteLine or other leftover debug code.
+   - What the max_tokens change in Program.cs does, and whether it is the only behavior change in that file.
 
-Constraints:
-- Do not modify any file in db/, src/Domain/, or schema/.
-- Do not stage or commit the real local.settings.json if it exists.
-- Do not touch the uncommitted changes to README.md, docs/, or src/ files already in the working tree. If the README needs the new section, report the change and do not write it to README.md; put it in a new file instead.
+3. Schema and data layer
+   - Whether db/schema_microsoft.sql is consistent with the schema notes (7 tables: ideas, envelopes, transcripts, idea_vectors, outbox, processed_events, ea_tech_stack) and whether it passes a basic syntax review.
+   - Whether the header date is wrong and any other obvious issues.
+   - Whether the pending revision-key change is reflected anywhere.
 
-Report: whether local.settings.json exists and is tracked, the path of the example file, the output of git check-ignore -v local.settings.json, and the git status --short output.
+4. Schema validation tests
+   - Whether src/Tests builds and tests run (dotnet test src/Tests). Report pass and fail counts.
+   - Whether IntakeRecordSchemaTests references schema/intake-record.v1.json correctly after the uncommitted schema change.
+
+5. Orchestrator and app readiness
+   - Whether src/Orchestrator exists, what it contains, and whether it has a host.json at the project root.
+   - Whether any Azure Functions project builds and what functions it defines. The earlier func start run found no functions because host.json was under src/Orchestrator.
+   - Whether any UI or HTTP endpoint exists in the repo.
+   - Whether the SQL repository layer exists and what it still needs (database user grants in db/grants-dev.sql, Function App identity).
+
+6. Docs and handoff
+   - Whether docs/integration-map.v1.md describes the five-item task order and where the repo stands against each item.
+   - Whether local.settings.example.json uses names that match the handoff config names (AzureAI__Endpoint, AzureAI__ChatDeployment, AzureAI__EmbeddingDeployment, Sql__ConnectionString). Flag any mismatch.
+
+Output format:
+- A short summary at the top: what works, what's blocked, and the three most important next actions.
+- Then a table per section with columns: Item, Status (Working / Partial / Broken / Unknown), Evidence (file path and line or command output), and Next step.
+- End with a list of exact commands I should run to fix each blocker, in order, and mark which ones are safe (read-only or reversible) and which need my confirmation first (commits, pushes, deletions, branch switches).
+
+Do not guess. If a check can't run, say so and why.
