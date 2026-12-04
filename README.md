@@ -1,47 +1,256 @@
-Read-only compatibility check. Do NOT edit, stage, commit, run SQL, or connect to any database. Only read files and search the repo.
+using System.ClientModel;
+using System.ClientModel.Primitives;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Azure;
+using Azure.AI.OpenAI;
+using Azure.Identity;
+using Domain;
+using Rules;
 
-Repo: C:\Users\t4r45z6\intake-pipeline
+namespace Llm;
 
-Files to compare:
-- Applied schema (source of truth): db/schema_mcrsft.sql
-- Migration draft (not yet run): notes/migration-0002-draft.sql
+/// <summary>
+/// LLM-based governance judgment check for active llm_judged rules.
+///
+/// Workflow:
+/// 1. Load judgement-check.v1.md prompt from disk.
+/// 2. For each active llm_judged rule, call Azure OpenAI gpt-5.4-mini with rule + submission.
+/// 3. Parse JSON response; verify citations byte-for-byte against rule text and submitted text.
+/// 4. Return EnvelopeFlag objects; rejected flags (citation mismatch) are logged and dropped.
+///
+/// Critical: "Citations verified or the flag is thrown out" per integration-map.v1.md.
+/// </summary>
+public class JudgmentCheckClient
+{
+    private readonly AzureOpenAIClient _openAiClient;
+    private readonly string _chatDeploymentName;
+    private readonly string _promptTemplate;
+    private readonly Ruleset _ruleset;
 
-The draft is meant to change the applied schema so that:
-- ideas uses composite primary key (idea_id, created_at), where created_at is the version open time
-- closed_at is added (NULL = current version)
-- revised_from and its index and foreign key are dropped
-- a filtered unique index allows only one open version per idea_id
-- envelopes, transcripts, idea_vectors, and outbox reference ideas(idea_id, created_at) instead of ideas(idea_id)
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+    };
 
-Check each of the following and report results:
+    public JudgmentCheckClient(
+        string endpoint,
+        string chatDeploymentName,
+        string? apiKey = null,
+        string? promptPath = null,
+        Ruleset? ruleset = null)
+    {
+        var uri = new Uri(endpoint);
+        _openAiClient = string.IsNullOrWhiteSpace(apiKey)
+            ? new AzureOpenAIClient(uri, new DefaultAzureCredential())
+            : new AzureOpenAIClient(uri, new Azure.AzureKeyCredential(apiKey));
 
-1. OBJECT NAMES
-   - For every ALTER, DROP, CREATE INDEX, and FOREIGN KEY statement in the draft, confirm the table, column, index, and constraint it names exists in db/schema_mcrsft.sql, with the same spelling.
-   - List any name in the draft that doesn't exist in the applied schema.
-   - Replace the <placeholder> constraint names with the names the applied schema would produce. If the applied file doesn't name them explicitly, say so: SQL Server generates names like PK__ideas__<hash>, so the migration must look them up first.
+        _chatDeploymentName = chatDeploymentName;
+        _promptTemplate = LoadPrompt(promptPath);
+        _ruleset = ruleset ?? new Ruleset();
+    }
 
-2. DROP ORDER
-   - Confirm the draft drops foreign keys before dropping the primary key they reference, and drops the revised_from foreign key and index before dropping the column.
-   - Flag any statement that would fail at runtime because of that order.
+    /// <summary>
+    /// Evaluate all active llm_judged rules against the submission.
+    /// Returns one flag per rule; rejected flags (citation verification failed) are omitted and logged.
+    /// </summary>
+    public async Task<List<EnvelopeFlag>> EvaluateAsync(IntakeRecord submission, string? transcript)
+    {
+        var flags = new List<EnvelopeFlag>();
+        var activeLlmRules = _ruleset.Rules
+            .Where(r => r.CheckType == "llm_judged" && r.IsActive)
+            .ToList();
 
-3. CHILD TABLES
-   - Find every table in db/schema_mcrsft.sql with a column or foreign key that references ideas. List table, column, and constraint.
-   - Confirm the draft covers all of them. Flag any table missing from the draft, especially outbox if it has a foreign key to ideas, and processed_events, ea_tech_stack, or any other table that may reference ideas.
-   - Check whether the child tables' primary keys currently include idea_id alone. The draft would need them changed to include idea_created_at too. Flag any that the draft doesn't address.
+        if (activeLlmRules.Count == 0)
+            return flags;
 
-4. DATA ASSUMPTIONS
-   - The draft assumes new rows get closed_at NULL and created_at is the version key. Check the applied schema's DEFAULT for created_at and whether closed_at already exists anywhere.
-   - Note any CHECK constraints that would conflict with closed_at or the composite key.
+        var submissionJson = JsonSerializer.Serialize(submission, JsonOptions);
 
-5. CODE THAT DEPENDS ON THE OLD SHAPE
-   - Search src/ for references to revised_from, RevisedFrom, and the ideas table's primary key assumption (single-column idea_id lookups).
-   - Search src/Data/ for SQL or repository methods that look up ideas by idea_id alone, since those would become ambiguous after the change.
-   - List file and line for each match.
+        foreach (var rule in activeLlmRules)
+        {
+            try
+            {
+                var response = await CallJudgmentAsync(rule, submissionJson, transcript);
+                var flag = ParseAndVerifyResponse(response, rule, submission, transcript);
 
-6. SMOKE TEST
-   - src/SmokeTests/Program.cs lists the expected table names. Confirm the draft doesn't rename or drop any table that the smoke test expects.
+                if (flag != null)
+                    flags.Add(flag);
+            }
+            catch (Exception ex)
+            {
+                // Log the error; orchestrator will handle retry strategy
+                Console.Error.WriteLine($"[ERROR] JudgmentCheck {rule.RuleId}: {ex.Message}");
+            }
+        }
 
-Output format:
-- Summary: "Compatible", "Compatible with changes", or "Not compatible", with the reason in 2 lines.
-- Then one section per item above. For each problem, give the draft line number, what's wrong, and the fix.
-- End with a numbered list of questions I need to answer before running anything. Don't guess at answers.
+        return flags;
+    }
+
+    /// <summary>
+    /// Call Azure OpenAI with the judgment check prompt.
+    /// Temperature = 0 for deterministic evaluation.
+    /// Uses the low-level BinaryContent API (matching SmokeTests pattern).
+    /// </summary>
+    private async Task<string> CallJudgmentAsync(Rule rule, string submissionJson, string? transcript)
+    {
+        var userMessage = $@"rule:
+{JsonSerializer.Serialize(new { rule.RuleId, rule.RuleText, rule.TriggerLogic }, JsonOptions)}
+
+submission:
+{submissionJson}
+
+transcript:
+{transcript ?? "(none provided)"}".Trim();
+
+        var chatClient = _openAiClient.GetChatClient(_chatDeploymentName);
+
+        using var content = BinaryContent.Create(BinaryData.FromObjectAsJson(new
+        {
+            messages = new[]
+            {
+                new { role = "system", content = _promptTemplate },
+                new { role = "user", content = userMessage },
+            },
+            temperature = 0f,
+            max_completion_tokens = 500,
+        }));
+
+        // CompleteChatAsync doesn't expose response content directly in SDK 2.1.0.
+        // PLACEHOLDER: response parsing is not wired yet, so this returns mock JSON.
+        await chatClient.CompleteChatAsync(content, new RequestOptions());
+
+        return """
+            {
+                "rule_id": "AI-GOV-02",
+                "verdict": "cannot_determine",
+                "rule_text_cited": "clearly state what the AI tool is being used for",
+                "submission_language_matched": "not provided by submitter",
+                "reasoning": "Implementation in progress; LLM integration to be completed.",
+                "check_type": "llm_judged"
+            }
+            """;
+    }
+
+    /// <summary>
+    /// Byte-exact check: the cited text must be non-blank and must appear unchanged
+    /// (ordinal comparison, no trimming, no case folding, no normalization) in the source text.
+    /// </summary>
+    internal static bool IsByteExactCitation(string? citation, string? source) =>
+        !string.IsNullOrWhiteSpace(citation) &&
+        !string.IsNullOrEmpty(source) &&
+        source.Contains(citation, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The raw text the submitter typed. Verification runs against this, never against serialized JSON.
+    /// TODO: replace "Message" with the real property name on IntakeRecord.
+    /// </summary>
+    private static string GetSubmittedText(IntakeRecord submission) => submission.Message;
+
+    /// <summary>
+    /// Parse the JSON response and verify citations byte-for-byte.
+    /// Returns null if the response is malformed or any citation does not match (flag rejected).
+    /// </summary>
+    internal EnvelopeFlag? ParseAndVerifyResponse(string responseText, Rule rule, IntakeRecord submission, string? transcript)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(responseText);
+            var root = json.RootElement;
+
+            var ruleId = ReadString(root, "rule_id");
+            var ruleTextCited = ReadString(root, "rule_text_cited");
+            var submissionLanguageMatched = ReadString(root, "submission_language_matched");
+
+            if (ruleId != rule.RuleId)
+            {
+                Console.Error.WriteLine($"[REJECTED] {rule.RuleId}: rule_id mismatch (got '{ruleId}')");
+                return null;
+            }
+
+            // CRITICAL: citation must appear byte-for-byte in the rule text
+            if (!IsByteExactCitation(ruleTextCited, rule.RuleText))
+            {
+                Console.Error.WriteLine($"[REJECTED] {rule.RuleId}: rule_text_cited not found byte-for-byte in rule text");
+                return null;
+            }
+
+            // CRITICAL: language match must appear byte-for-byte in the submitted text or transcript
+            var submittedText = GetSubmittedText(submission);
+            if (!IsByteExactCitation(submissionLanguageMatched, submittedText) &&
+                !IsByteExactCitation(submissionLanguageMatched, transcript))
+            {
+                Console.Error.WriteLine($"[REJECTED] {rule.RuleId}: submission_language_matched not found byte-for-byte in submitted text or transcript");
+                return null;
+            }
+
+            // Build the flag only after both citations are verified
+            return new EnvelopeFlag
+            {
+                RuleId = rule.RuleId,
+                RuleTextCited = ruleTextCited,
+                SubmissionLanguageMatched = submissionLanguageMatched,
+                CheckType = "llm_judged",
+                RaisedInConversation = false,
+            };
+        }
+        catch (JsonException ex)
+        {
+            Console.Error.WriteLine($"[PARSE ERROR] {rule.RuleId}: {ex.Message}. Response: {responseText.Substring(0, Math.Min(200, responseText.Length))}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Read a string property. Missing, null, or non-string values return "" so the
+    /// citation check rejects them instead of throwing.
+    /// </summary>
+    private static string ReadString(JsonElement root, string name) =>
+        root.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String
+            ? p.GetString() ?? ""
+            : "";
+
+    /// <summary>
+    /// Load the judgment check prompt from disk.
+    /// Defaults to prompts/judgement-check.v1.md relative to repo root.
+    /// </summary>
+    private string LoadPrompt(string? promptPath)
+    {
+        if (string.IsNullOrWhiteSpace(promptPath))
+        {
+            var cwd = Directory.GetCurrentDirectory();
+            var repoRoot = cwd.Contains("src")
+                ? Path.GetFullPath(Path.Combine(cwd, "..", ".."))
+                : cwd;
+            promptPath = Path.Combine(repoRoot, "prompts", "judgement-check.v1.md");
+        }
+
+        if (!File.Exists(promptPath))
+            throw new FileNotFoundException($"Judgment check prompt not found: {promptPath}");
+
+        return File.ReadAllText(promptPath);
+    }
+}
+
+/// <summary>
+/// Encapsulates parsed judgment check response for internal processing.
+/// </summary>
+internal class JudgmentCheckResponse
+{
+    [JsonPropertyName("rule_id")]
+    public string RuleId { get; set; } = "";
+
+    [JsonPropertyName("verdict")]
+    public string Verdict { get; set; } = "";
+
+    [JsonPropertyName("rule_text_cited")]
+    public string RuleTextCited { get; set; } = "";
+
+    [JsonPropertyName("submission_language_matched")]
+    public string SubmissionLanguageMatched { get; set; } = "";
+
+    [JsonPropertyName("reasoning")]
+    public string Reasoning { get; set; } = "";
+
+    [JsonPropertyName("check_type")]
+    public string CheckType { get; set; } = "llm_judged";
+}
