@@ -15,7 +15,7 @@ namespace Llm;
 ///
 /// Workflow:
 /// 1. Load judgement-check.v1.md prompt from disk.
-/// 2. For each active llm_judged rule, call Azure OpenAI gpt-5.4-mini with rule + submission.
+/// 2. For each active llm_judged rule, call Azure OpenAI gpt-5.4-mini with rule + submitted text.
 /// 3. Parse JSON response; verify citations byte-for-byte against rule text and submitted text.
 /// 4. Return EnvelopeFlag objects; rejected flags (citation mismatch) are logged and dropped.
 ///
@@ -52,9 +52,10 @@ public class JudgmentCheckClient
 
     /// <summary>
     /// Evaluate all active llm_judged rules against the submission.
+    /// submittedText is the raw text the submitter typed (from the system envelope).
     /// Returns one flag per rule; rejected flags (citation verification failed) are omitted and logged.
     /// </summary>
-    public async Task<List<EnvelopeFlag>> EvaluateAsync(IntakeRecord submission, string? transcript)
+    public async Task<List<EnvelopeFlag>> EvaluateAsync(IntakeRecord submission, string submittedText, string? transcript)
     {
         var flags = new List<EnvelopeFlag>();
         var activeLlmRules = _ruleset.Rules
@@ -70,8 +71,8 @@ public class JudgmentCheckClient
         {
             try
             {
-                var response = await CallJudgmentAsync(rule, submissionJson, transcript);
-                var flag = ParseAndVerifyResponse(response, rule, submission, transcript);
+                var response = await CallJudgmentAsync(rule, submissionJson, submittedText, transcript);
+                var flag = ParseAndVerifyResponse(response, rule, submittedText, transcript);
 
                 if (flag != null)
                     flags.Add(flag);
@@ -91,13 +92,16 @@ public class JudgmentCheckClient
     /// Temperature = 0 for deterministic evaluation.
     /// Uses the low-level BinaryContent API (matching SmokeTests pattern).
     /// </summary>
-    private async Task<string> CallJudgmentAsync(Rule rule, string submissionJson, string? transcript)
+    private async Task<string> CallJudgmentAsync(Rule rule, string submissionJson, string submittedText, string? transcript)
     {
         var userMessage = $@"rule:
 {JsonSerializer.Serialize(new { rule.RuleId, rule.RuleText, rule.TriggerLogic }, JsonOptions)}
 
 submission:
 {submissionJson}
+
+submitted_text:
+{submittedText}
 
 transcript:
 {transcript ?? "(none provided)"}".Trim();
@@ -141,16 +145,10 @@ transcript:
         source.Contains(citation, StringComparison.Ordinal);
 
     /// <summary>
-    /// The raw text the submitter typed. Verification runs against this, never against serialized JSON.
-    /// TODO: replace "Message" with the real property name on IntakeRecord.
-    /// </summary>
-    private static string GetSubmittedText(IntakeRecord submission) => submission.Message;
-
-    /// <summary>
     /// Parse the JSON response and verify citations byte-for-byte.
     /// Returns null if the response is malformed or any citation does not match (flag rejected).
     /// </summary>
-    internal EnvelopeFlag? ParseAndVerifyResponse(string responseText, Rule rule, IntakeRecord submission, string? transcript)
+    internal EnvelopeFlag? ParseAndVerifyResponse(string responseText, Rule rule, string submittedText, string? transcript)
     {
         try
         {
@@ -175,7 +173,6 @@ transcript:
             }
 
             // CRITICAL: language match must appear byte-for-byte in the submitted text or transcript
-            var submittedText = GetSubmittedText(submission);
             if (!IsByteExactCitation(submissionLanguageMatched, submittedText) &&
                 !IsByteExactCitation(submissionLanguageMatched, transcript))
             {
