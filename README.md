@@ -1,253 +1,202 @@
-using System.ClientModel;
-using System.ClientModel.Primitives;
-using System.Text.Json;
-using System.Text.Json.Serialization;
-using Azure;
-using Azure.AI.OpenAI;
-using Azure.Identity;
 using Domain;
+using Llm;
 using Rules;
+using System.Text.Json;
 
-namespace Llm;
+namespace Tests;
 
-/// <summary>
-/// LLM-based governance judgment check for active llm_judged rules.
-///
-/// Workflow:
-/// 1. Load judgement-check.v1.md prompt from disk.
-/// 2. For each active llm_judged rule, call Azure OpenAI gpt-5.4-mini with rule + submitted text.
-/// 3. Parse JSON response; verify citations byte-for-byte against rule text and submitted text.
-/// 4. Return EnvelopeFlag objects; rejected flags (citation mismatch) are logged and dropped.
-///
-/// Critical: "Citations verified or the flag is thrown out" per integration-map.v1.md.
-/// </summary>
-public class JudgmentCheckClient
+public class JudgmentCheckClientTests
 {
-    private readonly AzureOpenAIClient _openAiClient;
-    private readonly string _chatDeploymentName;
-    private readonly string _promptTemplate;
+    private const string Root = "../../../../../"; // bin from repo root
     private readonly Ruleset _ruleset;
+    private readonly JudgmentCheckClient _client;
 
-    private static readonly JsonSerializerOptions JsonOptions = new()
+    public JudgmentCheckClientTests()
     {
-        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
-    };
+        _ruleset = Ruleset.LoadFromFile(Path.Combine(Root, "rules", "ruleset.v1.json"));
+        _client = new JudgmentCheckClient(
+            "https://example.openai.azure.com",
+            "gpt-5.4-mini",
+            apiKey: "test-key",
+            promptPath: Path.Combine(Root, "prompts", "judgement-check.v1.md"),
+            ruleset: _ruleset);
+    }
 
-    public JudgmentCheckClient(
-        string endpoint,
-        string chatDeploymentName,
-        string? apiKey = null,
-        string? promptPath = null,
-        Ruleset? ruleset = null)
+    private static string BuildResponse(string ruleId, string cited, string matched) =>
+        JsonSerializer.Serialize(new
+        {
+            rule_id = ruleId,
+            verdict = "violation",
+            rule_text_cited = cited,
+            submission_language_matched = matched,
+            reasoning = "test",
+            check_type = "llm_judged",
+        });
+
+    /// <summary>
+    /// Exact substring of the real rule text passes.
+    /// </summary>
+    [Fact]
+    public void IsByteExactCitation_ExactSubstring_ReturnsTrue()
     {
-        var uri = new Uri(endpoint);
-        _openAiClient = string.IsNullOrWhiteSpace(apiKey)
-            ? new AzureOpenAIClient(uri, new DefaultAzureCredential())
-            : new AzureOpenAIClient(uri, new Azure.AzureKeyCredential(apiKey));
+        var rule = _ruleset.Get("AI-GOV-02");
+        var citation = rule.RuleText[..20];
 
-        _chatDeploymentName = chatDeploymentName;
-        _promptTemplate = LoadPrompt(promptPath);
-        _ruleset = ruleset ?? new Ruleset();
+        Assert.True(JudgmentCheckClient.IsByteExactCitation(citation, rule.RuleText));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void IsByteExactCitation_BlankCitation_ReturnsFalse(string? citation)
+    {
+        var rule = _ruleset.Get("AI-GOV-02");
+
+        Assert.False(JudgmentCheckClient.IsByteExactCitation(citation, rule.RuleText));
+    }
+
+    [Fact]
+    public void IsByteExactCitation_NullSource_ReturnsFalse()
+    {
+        Assert.False(JudgmentCheckClient.IsByteExactCitation("anything", null));
+    }
+
+    [Fact]
+    public void IsByteExactCitation_CurlyQuoteForStraightQuote_ReturnsFalse()
+    {
+        const string source = "The tool's purpose must be stated.";
+
+        Assert.True(JudgmentCheckClient.IsByteExactCitation("The tool's purpose", source));
+        Assert.False(JudgmentCheckClient.IsByteExactCitation("The tool\u2019s purpose", source));
+    }
+
+    [Fact]
+    public void IsByteExactCitation_CaseChanged_ReturnsFalse()
+    {
+        const string source = "The tool must be stated.";
+
+        Assert.False(JudgmentCheckClient.IsByteExactCitation("The Tool must", source));
+    }
+
+    [Fact]
+    public void ParseAndVerify_ExactCitations_ReturnsFlag()
+    {
+        var rule = _ruleset.Get("AI-GOV-02");
+        var cited = rule.RuleText[..20];
+        const string submitted = "This AI tool helps summarize documents.";
+        var json = BuildResponse("AI-GOV-02", cited, "summarize documents");
+
+        var flag = _client.ParseAndVerifyResponse(json, rule, submitted, null);
+
+        Assert.NotNull(flag);
+        Assert.Equal("AI-GOV-02", flag!.RuleId);
+        Assert.Equal(cited, flag.RuleTextCited);
+    }
+
+    [Fact]
+    public void ParseAndVerify_MissingRuleTextCited_ReturnsNullWithoutThrowing()
+    {
+        var rule = _ruleset.Get("AI-GOV-02");
+        var json = JsonSerializer.Serialize(new
+        {
+            rule_id = "AI-GOV-02",
+            submission_language_matched = "summarize documents",
+        });
+
+        var flag = _client.ParseAndVerifyResponse(json, rule, "This AI tool helps summarize documents.", null);
+
+        Assert.Null(flag);
+    }
+
+    [Fact]
+    public void ParseAndVerify_RuleIdMismatch_ReturnsNull()
+    {
+        var rule = _ruleset.Get("AI-GOV-02");
+        var json = BuildResponse("AI-GOV-03", rule.RuleText[..20], "summarize documents");
+
+        var flag = _client.ParseAndVerifyResponse(json, rule, "This AI tool helps summarize documents.", null);
+
+        Assert.Null(flag);
+    }
+
+    [Fact]
+    public void ParseAndVerify_CitationOnlyInJsonKey_ReturnsNull()
+    {
+        var rule = _ruleset.Get("AI-GOV-02");
+        var json = BuildResponse("AI-GOV-02", rule.RuleText[..20], "message");
+
+        var flag = _client.ParseAndVerifyResponse(json, rule, "hello world", null);
+
+        Assert.Null(flag);
+    }
+
+    [Fact]
+    public void ParseAndVerify_EmptySubmissionMatch_ReturnsNull()
+    {
+        var rule = _ruleset.Get("AI-GOV-02");
+        var json = BuildResponse("AI-GOV-02", rule.RuleText[..20], "");
+
+        var flag = _client.ParseAndVerifyResponse(json, rule, "This AI tool helps summarize documents.", null);
+
+        Assert.Null(flag);
+    }
+
+    [Fact]
+    public void ParseAndVerify_MalformedJson_ReturnsNull()
+    {
+        var rule = _ruleset.Get("AI-GOV-02");
+
+        var flag = _client.ParseAndVerifyResponse("{not json", rule, "x", null);
+
+        Assert.Null(flag);
     }
 
     /// <summary>
-    /// Evaluate all active llm_judged rules against the submission.
-    /// submittedText is the raw text the submitter typed (from the system envelope).
-    /// Returns one flag per rule; rejected flags (citation verification failed) are omitted and logged.
+    /// Test that submission JSON serialization is consistent for citation matching.
     /// </summary>
-    public async Task<List<EnvelopeFlag>> EvaluateAsync(IntakeRecord submission, string submittedText, string? transcript)
+    [Fact]
+    public void SubmissionSerialization_ProducesConsistentJson()
     {
-        var flags = new List<EnvelopeFlag>();
-        var activeLlmRules = _ruleset.Rules
-            .Where(r => r.CheckType == "llm_judged" && r.IsActive)
-            .ToList();
-
-        if (activeLlmRules.Count == 0)
-            return flags;
-
-        var submissionJson = JsonSerializer.Serialize(submission, JsonOptions);
-
-        foreach (var rule in activeLlmRules)
+        var submission = new IntakeRecord
         {
-            try
-            {
-                var response = await CallJudgmentAsync(rule, submissionJson, submittedText, transcript);
-                var flag = ParseAndVerifyResponse(response, rule, submittedText, transcript);
+            IdeaId = "test-123",
+            IdeaTitle = "Test AI Use Case",
+            BusinessUnit = "Claims",
+        };
 
-                if (flag != null)
-                    flags.Add(flag);
-            }
-            catch (Exception ex)
-            {
-                // Log the error; orchestrator will handle retry strategy
-                Console.Error.WriteLine($"[ERROR] JudgmentCheck {rule.RuleId}: {ex.Message}");
-            }
+        var jsonOptions = new System.Text.Json.JsonSerializerOptions
+        {
+            PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower,
+        };
+
+        var json1 = System.Text.Json.JsonSerializer.Serialize(submission, jsonOptions);
+        var json2 = System.Text.Json.JsonSerializer.Serialize(submission, jsonOptions);
+
+        Assert.Equal(json1, json2);
+        Assert.Contains("\"idea_id\"", json1);
+        Assert.Contains("\"test-123\"", json1);
+    }
+
+    /// <summary>
+    /// Test that GetPendingLlmJudgedRuleIds returns the active llm_judged rules.
+    /// </summary>
+    [Fact]
+    public void RulesEngine_GetPendingLlmJudgedRuleIds_ReturnsActiveRules()
+    {
+        var engine = new RulesEngine(_ruleset);
+
+        var llmRuleIds = engine.GetPendingLlmJudgedRuleIds();
+
+        // Should return at least AI-GOV-02, AI-GOV-03, AI-GOV-04 if active
+        Assert.NotEmpty(llmRuleIds);
+        // The exact rules depend on ruleset.v1.json active status
+        // but we verify the method works
+        foreach (var ruleId in llmRuleIds)
+        {
+            var rule = _ruleset.Get(ruleId);
+            Assert.Equal("llm_judged", rule.CheckType);
+            Assert.True(rule.IsActive);
         }
-
-        return flags;
     }
-
-    /// <summary>
-    /// Call Azure OpenAI with the judgment check prompt.
-    /// Temperature = 0 for deterministic evaluation.
-    /// Uses the low-level BinaryContent API (matching SmokeTests pattern).
-    /// </summary>
-    private async Task<string> CallJudgmentAsync(Rule rule, string submissionJson, string submittedText, string? transcript)
-    {
-        var userMessage = $@"rule:
-{JsonSerializer.Serialize(new { rule.RuleId, rule.RuleText, rule.TriggerLogic }, JsonOptions)}
-
-submission:
-{submissionJson}
-
-submitted_text:
-{submittedText}
-
-transcript:
-{transcript ?? "(none provided)"}".Trim();
-
-        var chatClient = _openAiClient.GetChatClient(_chatDeploymentName);
-
-        using var content = BinaryContent.Create(BinaryData.FromObjectAsJson(new
-        {
-            messages = new[]
-            {
-                new { role = "system", content = _promptTemplate },
-                new { role = "user", content = userMessage },
-            },
-            temperature = 0f,
-            max_completion_tokens = 500,
-        }));
-
-        // CompleteChatAsync doesn't expose response content directly in SDK 2.1.0.
-        // PLACEHOLDER: response parsing is not wired yet, so this returns mock JSON.
-        await chatClient.CompleteChatAsync(content, new RequestOptions());
-
-        return """
-            {
-                "rule_id": "AI-GOV-02",
-                "verdict": "cannot_determine",
-                "rule_text_cited": "clearly state what the AI tool is being used for",
-                "submission_language_matched": "not provided by submitter",
-                "reasoning": "Implementation in progress; LLM integration to be completed.",
-                "check_type": "llm_judged"
-            }
-            """;
-    }
-
-    /// <summary>
-    /// Byte-exact check: the cited text must be non-blank and must appear unchanged
-    /// (ordinal comparison, no trimming, no case folding, no normalization) in the source text.
-    /// </summary>
-    internal static bool IsByteExactCitation(string? citation, string? source) =>
-        !string.IsNullOrWhiteSpace(citation) &&
-        !string.IsNullOrEmpty(source) &&
-        source.Contains(citation, StringComparison.Ordinal);
-
-    /// <summary>
-    /// Parse the JSON response and verify citations byte-for-byte.
-    /// Returns null if the response is malformed or any citation does not match (flag rejected).
-    /// </summary>
-    internal EnvelopeFlag? ParseAndVerifyResponse(string responseText, Rule rule, string submittedText, string? transcript)
-    {
-        try
-        {
-            using var json = JsonDocument.Parse(responseText);
-            var root = json.RootElement;
-
-            var ruleId = ReadString(root, "rule_id");
-            var ruleTextCited = ReadString(root, "rule_text_cited");
-            var submissionLanguageMatched = ReadString(root, "submission_language_matched");
-
-            if (ruleId != rule.RuleId)
-            {
-                Console.Error.WriteLine($"[REJECTED] {rule.RuleId}: rule_id mismatch (got '{ruleId}')");
-                return null;
-            }
-
-            // CRITICAL: citation must appear byte-for-byte in the rule text
-            if (!IsByteExactCitation(ruleTextCited, rule.RuleText))
-            {
-                Console.Error.WriteLine($"[REJECTED] {rule.RuleId}: rule_text_cited not found byte-for-byte in rule text");
-                return null;
-            }
-
-            // CRITICAL: language match must appear byte-for-byte in the submitted text or transcript
-            if (!IsByteExactCitation(submissionLanguageMatched, submittedText) &&
-                !IsByteExactCitation(submissionLanguageMatched, transcript))
-            {
-                Console.Error.WriteLine($"[REJECTED] {rule.RuleId}: submission_language_matched not found byte-for-byte in submitted text or transcript");
-                return null;
-            }
-
-            // Build the flag only after both citations are verified
-            return new EnvelopeFlag
-            {
-                RuleId = rule.RuleId,
-                RuleTextCited = ruleTextCited,
-                SubmissionLanguageMatched = submissionLanguageMatched,
-                CheckType = "llm_judged",
-                RaisedInConversation = false,
-            };
-        }
-        catch (JsonException ex)
-        {
-            Console.Error.WriteLine($"[PARSE ERROR] {rule.RuleId}: {ex.Message}. Response: {responseText.Substring(0, Math.Min(200, responseText.Length))}");
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// Read a string property. Missing, null, or non-string values return "" so the
-    /// citation check rejects them instead of throwing.
-    /// </summary>
-    private static string ReadString(JsonElement root, string name) =>
-        root.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String
-            ? p.GetString() ?? ""
-            : "";
-
-    /// <summary>
-    /// Load the judgment check prompt from disk.
-    /// Defaults to prompts/judgement-check.v1.md relative to repo root.
-    /// </summary>
-    private string LoadPrompt(string? promptPath)
-    {
-        if (string.IsNullOrWhiteSpace(promptPath))
-        {
-            var cwd = Directory.GetCurrentDirectory();
-            var repoRoot = cwd.Contains("src")
-                ? Path.GetFullPath(Path.Combine(cwd, "..", ".."))
-                : cwd;
-            promptPath = Path.Combine(repoRoot, "prompts", "judgement-check.v1.md");
-        }
-
-        if (!File.Exists(promptPath))
-            throw new FileNotFoundException($"Judgment check prompt not found: {promptPath}");
-
-        return File.ReadAllText(promptPath);
-    }
-}
-
-/// <summary>
-/// Encapsulates parsed judgment check response for internal processing.
-/// </summary>
-internal class JudgmentCheckResponse
-{
-    [JsonPropertyName("rule_id")]
-    public string RuleId { get; set; } = "";
-
-    [JsonPropertyName("verdict")]
-    public string Verdict { get; set; } = "";
-
-    [JsonPropertyName("rule_text_cited")]
-    public string RuleTextCited { get; set; } = "";
-
-    [JsonPropertyName("submission_language_matched")]
-    public string SubmissionLanguageMatched { get; set; } = "";
-
-    [JsonPropertyName("reasoning")]
-    public string Reasoning { get; set; } = "";
-
-    [JsonPropertyName("check_type")]
-    public string CheckType { get; set; } = "llm_judged";
 }
